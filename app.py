@@ -7,6 +7,7 @@
 """
 
 import datetime as dt
+import calendar
 import os
 import sqlite3
 from io import BytesIO
@@ -48,8 +49,8 @@ ACCOUNT_KINDS = {
 }
 
 DEFAULT_CURATORS = [
-    ("Сотрудник 1", 0.0),
-    ("Сотрудник 2", 0.0),
+    ("Саша", 0.0),
+    ("Ксюша", 0.0),
 ]
 
 
@@ -283,8 +284,8 @@ def statistics_table(year):
                     out[m] = float(group["value"].sum())
                 elif metric == "docs":
                     out[m] = int(len(group))
-                else:  # отгрузки — число уникальных дат
-                    out[m] = int(group["date"].nunique())
+                else:  # каждый файл — отдельная отгрузка
+                    out[m] = int(len(group))
         return out
 
     add("СТИ — строки", ship_values("STI", "rows"))
@@ -687,7 +688,7 @@ def main():
     scope = curators if is_admin else ([me] if role == "Сотрудник" else [])
 
     tabs = st.tabs(
-        ["Загрузка отгрузок", "График работ", "Показатели", "Сводка", "Выгрузка для руководства"]
+        ["Загрузка отгрузок", "График работ", "Показатели", "Сводка", "Выгрузка для руководства", "Архив: просмотр", "Задачи руководителя"]
     )
 
     # ---------------- Загрузка отгрузочных документов ----------------
@@ -737,7 +738,7 @@ def main():
     # ---------------- График работ ----------------
     with tabs[1]:
         st.subheader("График работ на месяц")
-        st.caption("Отметьте виды работ, которые выполнялись в каждый день. Одна строка — день и куратор.")
+        st.caption("Выберите неделю: строки — виды работ, столбцы — дни и сотрудники. Отметки сохраняются только для выбранной недели.")
         if not curators:
             st.info("Нет активных кураторов — добавьте их в разделе «Руководитель».")
         else:
@@ -747,35 +748,40 @@ def main():
                 default=curators if is_admin else scope,
             )
             frame = schedule_frame(year, month)
-            labels = [label for _, label in ACTIVITIES]
-            view = frame[frame["Куратор"].isin(picked)] if picked else frame.iloc[0:0]
+            weeks = [week for week in calendar.Calendar(firstweekday=0).monthdatescalendar(year, month)]
+            week_index = st.selectbox(
+                "Неделя", range(len(weeks)),
+                format_func=lambda i: f"{weeks[i][0]:%d.%m} — {weeks[i][-1]:%d.%m}",
+                key=f"week_{year}_{month}",
+            )
+            dates = [d for d in weeks[week_index] if d.month == month]
+            view = frame[(frame["Куратор"].isin(picked)) & (frame["_iso"].isin([d.isoformat() for d in dates]))]
             if view.empty:
                 st.info("Нет строк для отображения.")
             else:
+                columns = {}
+                for _, row in view.iterrows():
+                    title = f"{row['Дата']} · {row['Куратор']}"
+                    columns[title] = [bool(row[label]) for _, label in ACTIVITIES]
+                grid = pd.DataFrame({"Вид работ": [label for _, label in ACTIVITIES], **columns})
                 editor = st.data_editor(
-                    view[["Дата", "Куратор"] + labels],
+                    grid,
                     hide_index=True,
                     width="stretch",
-                    disabled=["Дата", "Куратор"],
-                    column_config={label: st.column_config.CheckboxColumn(label, default=False) for label in labels},
-                    key=f"sched_{year}_{month}",
+                    disabled=["Вид работ"],
+                    key=f"sched_calendar_{year}_{month}_{week_index}_{'_'.join(picked)}",
                 )
-                if st.button("Сохранить график", type="primary"):
-                    ym = f"{year}-{month:02d}"
+                if st.button("Сохранить неделю", type="primary"):
                     records = []
-                    for idx, row in editor.iterrows():
-                        iso = frame.loc[idx, "_iso"]
-                        for code, label in ACTIVITIES:
-                            records.append((iso, row["Куратор"], code, 1 if row[label] else 0))
-                    marks = ",".join("?" for _ in picked)
+                    for _, row in view.iterrows():
+                        title = f"{row['Дата']} · {row['Куратор']}"
+                        for idx, (code, _) in enumerate(ACTIVITIES):
+                            records.append((row["_iso"], row["Куратор"], code, int(editor.iloc[idx][title])))
                     conn = connect()
                     try:
-                        conn.execute(
-                            f"DELETE FROM activities WHERE substr(date, 1, 7) = ? AND curator IN ({marks})",
-                            (ym, *picked),
-                        )
                         conn.executemany(
-                            "INSERT INTO activities (date, curator, code, done) VALUES (?, ?, ?, ?)", records
+                            "INSERT INTO activities (date, curator, code, done) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(date, curator, code) DO UPDATE SET done=excluded.done", records
                         )
                         conn.commit()
                     finally:
@@ -783,6 +789,8 @@ def main():
                     st.success("График сохранён.")
 
             weekly = schedule_weekly(schedule_frame(year, month), year, month)
+            if not is_admin and not weekly.empty:
+                weekly = weekly[weekly["Куратор"].isin(scope)]
             if not weekly.empty:
                 st.markdown("**Итоги по неделям**")
                 st.dataframe(weekly, width="stretch", hide_index=True)
@@ -1013,30 +1021,63 @@ def main():
             else:
                 st.dataframe(weekly, width="stretch", hide_index=True)
 
-            st.markdown("**Задачи руководителя**")
+    # Архив просматривается непосредственно из файла, без импорта в базу.
+    with tabs[5]:
+        st.subheader("Архив: предварительный просмотр")
+        if not is_admin:
+            st.warning("Просмотр архива предусмотрен для руководителя.")
+        else:
+            st.warning("Предварительный просмотр: данные не сохраняются в базу. Итоги, пустые даты и формулы требуют проверки перед импортом.")
+            archive = st.file_uploader("Выберите исходную книгу Excel", type=["xlsx"], key="archive_preview")
+            if archive:
+                try:
+                    from openpyxl import load_workbook
+                    book = load_workbook(BytesIO(archive.getvalue()), data_only=True, read_only=True)
+                    sheet_name = st.selectbox("Лист книги", book.sheetnames, key="archive_sheet")
+                    sheet = book[sheet_name]
+                    raw = list(sheet.iter_rows(values_only=True))
+                    book.close()
+                    max_cols = max((len(row) for row in raw), default=0)
+                    if raw and max_cols:
+                        from openpyxl.utils import get_column_letter
+                        preview = pd.DataFrame(raw, columns=[get_column_letter(i) for i in range(1, max_cols + 1)])
+                        preview = preview.dropna(how="all").dropna(axis=1, how="all")
+                        st.caption("Показаны исходные строки листа, включая заголовки и итоги; формулы отображаются по сохранённому в Excel результату.")
+                        if st.checkbox("Показать только строки с датой выбранного месяца", key="archive_month_filter"):
+                            ym = f"{year}-{month:02d}"
+                            mask = preview.apply(lambda row: any(month_of(value) == ym for value in row), axis=1)
+                            preview = preview[mask]
+                            st.caption("Фильтр ищет дату в любой ячейке строки. Строки без даты, заголовки и итоги могут быть скрыты; графики с объединёнными датами смотрите без фильтра.")
+                        st.dataframe(preview.astype(str).replace("None", ""), hide_index=False, width="stretch")
+                    else:
+                        st.info("Лист пуст.")
+                except Exception as exc:
+                    st.error(f"Не удалось прочитать книгу: {exc}")
+
+    with tabs[6]:
+        st.subheader("Задачи руководителя")
+        if not is_admin:
+            st.warning("Раздел доступен при выборе роли руководителя и вводе пароля.")
+        else:
+            st.caption("Задачи за выбранный месяц. Этот прототип пока не обеспечивает полноценное разграничение доступа.")
             tasks = read_df("SELECT * FROM tasks WHERE substr(date, 1, 7) = ?", (f"{year}-{month:02d}",))
-            task_edit = tasks[["date", "task", "department", "counterparty"]].rename(
-                columns={"date": "Дата", "task": "Задача", "department": "Отдел", "counterparty": "Контрагент"}
-            )
-            if task_edit.empty:
-                task_edit = pd.DataFrame(columns=["Дата", "Задача", "Отдел", "Контрагент"])
+            task_edit = tasks.rename(columns={"date": "Дата", "task": "Задача", "department": "Отдел", "counterparty": "Контрагент"})
             task_edit["Дата"] = task_edit["Дата"].apply(fmt_date)
-            edited_tasks = st.data_editor(
-                task_edit, num_rows="dynamic", width="stretch", hide_index=True,
-                key=f"tasks_{year}_{month}",
-            )
-            if st.button("Сохранить задачи"):
+            edited_tasks = st.data_editor(task_edit, num_rows="dynamic", width="stretch", hide_index=True, key=f"leader_tasks_{year}_{month}")
+            if st.button("Сохранить задачи руководителя"):
                 rows = []
+                invalid = False
                 for _, r in edited_tasks.iterrows():
                     iso = norm_date(r["Дата"])
-                    if iso and (r["Задача"] or r["Контрагент"]):
-                        rows.append((iso, r["Задача"], r["Отдел"], r["Контрагент"]))
-                replace_period(
-                    "tasks", "date", f"{year}-{month:02d}",
-                    pd.DataFrame(rows, columns=["date", "task", "department", "counterparty"]),
-                    ["date", "task", "department", "counterparty"],
-                )
-                st.success("Задачи сохранены.")
+                    if not iso or iso[:7] != f"{year}-{month:02d}" or not str(r["Задача"] or "").strip():
+                        invalid = True
+                        break
+                    rows.append((iso, r["Задача"], r["Отдел"], r["Контрагент"]))
+                if invalid:
+                    st.error("Укажите задачу и дату выбранного месяца для каждой строки; изменения не сохранены.")
+                else:
+                    replace_period("tasks", "date", f"{year}-{month:02d}", pd.DataFrame(rows, columns=["date", "task", "department", "counterparty"]), ["date", "task", "department", "counterparty"])
+                    st.success("Задачи сохранены.")
 
     # ---------------- Выгрузка ----------------
     with tabs[4]:
